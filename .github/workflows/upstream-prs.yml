@@ -12,6 +12,7 @@ env:
   MAIN: a584c13b3c6d9337b0b37f040bc747d2dadc294e
   PROOF_VERIFY_32BIT: b15d3e22346ccc1994b1368696dd3e50e98e09fd
   RANDOM_BYTES: 83c10299f1ac8d7d483bf8fed7db7c8a97d06acc
+  BBS_MEM_NAMES: 9dc42cd339403542e5284199e449cfffb880fffe
   BLST_COMMIT: db3defd0d501cc2bb1cdd59cb955d1a421821441
 
 jobs:
@@ -21,7 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         platform: [ linux/386, linux/arm/v7 ]
-        variant: [ MAIN, PROOF_VERIFY_32BIT, BOTH ]
+        variant: [ MAIN, PROOF_VERIFY_32BIT, ALL ]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -29,7 +30,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Sources of the variant
-        if: matrix.variant != 'BOTH'
+        if: matrix.variant != 'ALL'
         run: git checkout "${{ env[matrix.variant] }}" -- src
       - run: git diff --stat "$MAIN" -- src
       - uses: docker/setup-qemu-action@v3
@@ -64,6 +65,55 @@ jobs:
             exit 1
           fi
 
+  consumer:
+    name: Program that compiles the sources, ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [ MAIN, BBS_MEM_NAMES ]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout "${{ env[matrix.variant] }}" -- src
+      - name: Build the static library from the sources
+        run: sh ci-upstream/lib.sh
+      - name: C library memory functions defined in the library
+        run: nm -A out/libbbs.a | grep -E ' [TW] (memcpy|memmove|memcmp|memset)$' || echo "none"
+      - name: memcmp in a program linked with the library
+        run: |
+          cc -O2 -Iinclude ci-upstream/memcmp-order.c out/libbbs.a -o out/memcmp-order
+          ./out/memcmp-order
+
+  macos-cmake:
+    name: macOS CMake tests, ${{ matrix.variant }}${{ matrix.cc && ', BBS_CRYPTO_CC' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: MAIN
+            cc: false
+          - variant: RANDOM_BYTES
+            cc: true
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout "${{ env[matrix.variant] }}" -- src
+      - name: Build and test as upstream's build.yml does
+        run: |
+          if [ "${{ matrix.cc }}" = true ]; then
+            cmake -S . -B build -DCMAKE_C_FLAGS=-DBBS_CRYPTO_CC "-DCMAKE_SHARED_LINKER_FLAGS=-framework Security" "-DCMAKE_EXE_LINKER_FLAGS=-framework Security"
+          else
+            cmake -S . -B build
+          fi
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+      - name: Random bytes functions referenced by libbbs.dylib
+        run: nm -u "$(find build -name libbbs.dylib)" | grep -E '_getentropy|_SecRandomCopyBytes'
+
   ios:
     name: iOS ${{ matrix.sdk }}, BBS_CRYPTO_CC, ${{ matrix.variant }}
     strategy:
@@ -79,7 +129,7 @@ jobs:
           - sdk: iphonesimulator
             target: arm64-apple-ios15.0-simulator
             variant: RANDOM_BYTES
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
         with:
