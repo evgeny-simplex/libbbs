@@ -1,0 +1,97 @@
+name: upstream PRs
+
+on:
+  push:
+    branches: [ ep/upstream-prs-ci ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MAIN: a584c13b3c6d9337b0b37f040bc747d2dadc294e
+  PROOF_VERIFY_32BIT: b15d3e22346ccc1994b1368696dd3e50e98e09fd
+  RANDOM_BYTES: 83c10299f1ac8d7d483bf8fed7db7c8a97d06acc
+  BLST_COMMIT: db3defd0d501cc2bb1cdd59cb955d1a421821441
+
+jobs:
+  cmake-32bit:
+    name: CMake tests, ${{ matrix.platform }}, ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ linux/386, linux/arm/v7 ]
+        variant: [ MAIN, PROOF_VERIFY_32BIT, BOTH ]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sources of the variant
+        if: matrix.variant != 'BOTH'
+        run: git checkout "${{ env[matrix.variant] }}" -- src
+      - run: git diff --stat "$MAIN" -- src
+      - uses: docker/setup-qemu-action@v3
+        if: matrix.platform == 'linux/arm/v7'
+      - name: Build and test as upstream's build.yml does
+        run: >
+          docker run --rm --platform ${{ matrix.platform }} -v "$PWD:/w" -w /w alpine:3.21
+          sh -c "apk add --no-cache build-base cmake git && uname -m && cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure"
+
+  android:
+    name: Android ${{ matrix.triple }}, ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        triple: [ armv7a-linux-androideabi26, aarch64-linux-android26 ]
+        variant: [ MAIN, RANDOM_BYTES ]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout "${{ env[matrix.variant] }}" -- src
+      - name: Build the shared library with the NDK
+        run: |
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC="$bin/${{ matrix.triple }}-clang" AR="$bin/llvm-ar" SHARED=.so sh ci-upstream/lib.sh
+          "$bin/llvm-nm" -D --undefined-only out/libbbs.so > out/undefined.txt
+      - name: getentropy, absent from the libc of API level 26, is not referenced
+        run: |
+          if grep -w getentropy out/undefined.txt; then
+            echo "libbbs.so references getentropy"
+            exit 1
+          fi
+
+  ios:
+    name: iOS ${{ matrix.sdk }}, BBS_CRYPTO_CC, ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sdk: iphoneos
+            target: arm64-apple-ios15.0
+            variant: MAIN
+          - sdk: iphoneos
+            target: arm64-apple-ios15.0
+            variant: RANDOM_BYTES
+          - sdk: iphonesimulator
+            target: arm64-apple-ios15.0-simulator
+            variant: RANDOM_BYTES
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout "${{ env[matrix.variant] }}" -- src
+      - name: Build the static library
+        run: |
+          CC="xcrun -sdk ${{ matrix.sdk }} clang -target ${{ matrix.target }}" AR="xcrun -sdk ${{ matrix.sdk }} ar" DEFS=-DBBS_CRYPTO_CC sh ci-upstream/lib.sh
+          nm -u out/libbbs.a > out/undefined.txt
+      - name: getentropy, a non-public symbol on iOS, is not referenced
+        run: |
+          if grep -w _getentropy out/undefined.txt; then
+            echo "libbbs.a references getentropy"
+            exit 1
+          fi
